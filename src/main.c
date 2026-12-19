@@ -92,6 +92,37 @@ static void print_status_json(FILE *out, const ThIndex *idx) {
             st.dirty_count);
 }
 
+static void print_extract_json(FILE *out, const ThExtractResp *r) {
+    if (!r->found) {
+        fputs("{\"found\":false}", out);
+        return;
+    }
+    fputs("{\"found\":true,\"path\":", out);
+    th_json_print_str(out, r->path);
+    fputs(",\"symbol\":", out);
+    th_json_print_str(out, r->symbol);
+    fputs(",\"kind\":", out);
+    th_json_print_str(out, th_sym_kind_name(r->kind));
+    fprintf(out, ",\"start_line\":%u,\"end_line\":%u,\"tokens\":%u,\"content\":",
+            r->start_line, r->end_line, r->tokens);
+    th_json_print_str(out, r->content);
+    fputc('}', out);
+}
+
+static void print_tree_json(FILE *out, const ThTreeResp *r) {
+    fprintf(out, "{\"total_files\":%u,\"total_lines\":%u,\"total_tokens\":%llu,\"entries\":[",
+            r->total_files, r->total_lines, (unsigned long long)r->total_tokens);
+    for (uint32_t i = 0; i < r->count; i++) {
+        const ThTreeEntry *e = &r->entries[i];
+        if (i > 0) fputc(',', out);
+        fputs("{\"path\":", out);
+        th_json_print_str(out, e->path);
+        fprintf(out, ",\"kind\":\"%s\",\"depth\":%u,\"files\":%u,\"lines\":%u,\"tokens\":%u}",
+                e->is_dir ? "dir" : "file", e->depth, e->files, e->lines, e->tokens);
+    }
+    fputs("]}", out);
+}
+
 /* ---------- Multi-Root Cache & MCP JSON-RPC over stdio ---------- */
 
 typedef struct {
@@ -258,6 +289,8 @@ static int run_mcp_serve(const char *default_root, const char *custom_index_path
                   "{\"name\":\"context_locate\",\"description\":\"Hierarchy and dependency-aware code locator\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"anchor\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"}}},\"subtree\":{\"type\":\"string\"},\"k\":{\"type\":\"integer\"}}}},"
                   "{\"name\":\"context_grep_cone\",\"description\":\"Tree/graph-scoped exact or regex grep\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"regex\":{\"type\":\"boolean\"},\"anchor\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"}}},\"scope\":{\"type\":\"string\",\"enum\":[\"subtree\",\"graph_2hop\",\"global\"]},\"subtree\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}},"
                   "{\"name\":\"context_pack\",\"description\":\"Token-budgeted ring context packer\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"targets\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}}}},\"query\":{\"type\":\"string\"},\"budget_tokens\":{\"type\":\"integer\"},\"include_tests\":{\"type\":\"boolean\"}}}},"
+                  "{\"name\":\"context_extract\",\"description\":\"Extract the exact enclosing AST symbol or span at a file path and line\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+                  "{\"name\":\"context_tree\",\"description\":\"Directory token-count rollup and instant glob path finder from mmap index\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"subtree\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"max_depth\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}},"
                   "{\"name\":\"context_reindex\",\"description\":\"Update a single file in the live overlay or compact the full index\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}},"
                   "{\"name\":\"context_status\",\"description\":\"Index health and stats\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"}}}}"
                   "]}}\n",
@@ -342,6 +375,25 @@ static int run_mcp_serve(const char *default_root, const char *custom_index_path
                 ThPackResp resp;
                 th_query_pack(idx, &req, &req_arena, &resp);
                 print_pack_json(mem, &resp);
+            } else if (tool_is(tname, "context_extract", "context.extract")) {
+                ThExtractReq req = {
+                    .path = th_json_str(args, "path", ""),
+                    .line = (uint32_t)th_json_num(args, "line", 0),
+                    .symbol = th_json_str(args, "symbol", NULL)
+                };
+                ThExtractResp resp;
+                th_query_extract(idx, &req, &req_arena, &resp);
+                print_extract_json(mem, &resp);
+            } else if (tool_is(tname, "context_tree", "context.tree")) {
+                ThTreeReq req = {
+                    .subtree = th_json_str(args, "subtree", NULL),
+                    .pattern = th_json_str(args, "pattern", NULL),
+                    .max_depth = (uint32_t)th_json_num(args, "max_depth", 2),
+                    .limit = (uint32_t)th_json_num(args, "limit", 150)
+                };
+                ThTreeResp resp;
+                th_query_tree(idx, &req, &req_arena, &resp);
+                print_tree_json(mem, &resp);
             } else if (tool_is(tname, "context_reindex", "context.reindex")) {
                 const char *fpath = th_json_str(args, "path", NULL);
                 if (fpath && fpath[0]) th_index_update_file(idx, fpath);
@@ -384,9 +436,11 @@ static void usage(void) {
             "  treeholic index  [--root DIR] [--out FILE]\n"
             "  treeholic locate [--root DIR] [--index FILE] [--anchor PATH] [--subtree DIR] [-k N] [--json] QUERY\n"
             "  treeholic grep   [--root DIR] [--index FILE] [--anchor PATH] [--scope subtree|graph_2hop|global] [--subtree DIR] [--regex] [--max N] [--json] PATTERN\n"
-            "  treeholic pack   [--root DIR] [--index FILE] [--target PATH:START:END ...] [--query Q] [--budget TOKENS] [--no-tests] [--json]\n"
-            "  treeholic status [--root DIR] [--index FILE] [--json]\n"
-            "  treeholic serve  [--root DIR] [--index FILE]\n");
+            "  treeholic pack    [--root DIR] [--index FILE] [--target PATH:START:END ...] [--query Q] [--budget TOKENS] [--no-tests] [--json]\n"
+            "  treeholic extract [--root DIR] [--index FILE] [--line N] [--symbol SYM] [--json] PATH\n"
+            "  treeholic tree    [--root DIR] [--index FILE] [--subtree DIR] [--depth N] [--max N] [--json] [GLOB]\n"
+            "  treeholic status  [--root DIR] [--index FILE] [--json]\n"
+            "  treeholic serve   [--root DIR] [--index FILE]\n");
 }
 
 int main(int argc, char **argv) {
@@ -404,9 +458,12 @@ int main(int argc, char **argv) {
     const char *anchor_path = NULL;
     uint32_t anchor_line = 0;
     const char *subtree = NULL;
+    const char *symbol_arg = NULL;
     uint32_t k = 10;
     uint32_t max_hits = 40;
     uint32_t budget = 8000;
+    uint32_t line_arg = 0;
+    uint32_t depth_arg = 2;
     bool is_regex = false;
     bool include_tests = true;
     ThGrepScope scope = TH_SCOPE_GLOBAL;
@@ -425,6 +482,12 @@ int main(int argc, char **argv) {
             anchor_path = argv[++i];
         } else if (strcmp(argv[i], "--subtree") == 0 && i + 1 < argc) {
             subtree = argv[++i];
+        } else if (strcmp(argv[i], "--line") == 0 && i + 1 < argc) {
+            line_arg = (uint32_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--depth") == 0 && i + 1 < argc) {
+            depth_arg = (uint32_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--symbol") == 0 && i + 1 < argc) {
+            symbol_arg = argv[++i];
         } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
             k = (uint32_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--max") == 0 && i + 1 < argc) {
@@ -575,6 +638,46 @@ int main(int argc, char **argv) {
                 printf("--- [Ring %u | %s | %s:%u-%u | ~%u tok] ---\n%s\n",
                        b->ring, b->mode, b->path, b->start_line, b->end_line,
                        b->tokens, b->content);
+            }
+        }
+    } else if (strcmp(cmd, "extract") == 0) {
+        ThExtractReq req = {
+            .path = query_arg ? query_arg : "",
+            .line = line_arg,
+            .symbol = symbol_arg
+        };
+        ThExtractResp resp;
+        th_query_extract(&idx, &req, &arena, &resp);
+        if (json_out) {
+            print_extract_json(stdout, &resp);
+            fputc('\n', stdout);
+        } else if (!resp.found) {
+            fprintf(stderr, "Not found: %s\n", req.path);
+        } else {
+            printf("--- %s:%u-%u", resp.path, resp.start_line, resp.end_line);
+            if (resp.symbol) printf(" (%s %s)", th_sym_kind_name(resp.kind), resp.symbol);
+            printf(" ~%u tok ---\n%s\n", resp.tokens, resp.content);
+        }
+    } else if (strcmp(cmd, "tree") == 0) {
+        ThTreeReq req = {
+            .subtree = subtree,
+            .pattern = query_arg,
+            .max_depth = depth_arg,
+            .limit = (max_hits == 40) ? 150 : max_hits
+        };
+        ThTreeResp resp;
+        th_query_tree(&idx, &req, &arena, &resp);
+        if (json_out) {
+            print_tree_json(stdout, &resp);
+            fputc('\n', stdout);
+        } else {
+            printf("Total: %u files, %u lines, %llu tokens\n",
+                   resp.total_files, resp.total_lines, (unsigned long long)resp.total_tokens);
+            for (uint32_t i = 0; i < resp.count; i++) {
+                const ThTreeEntry *e = &resp.entries[i];
+                printf("%*s%s%s (%u files, %u lines, %u tok)\n",
+                       (int)e->depth * 2, "", e->path, e->is_dir ? "/" : "",
+                       e->files, e->lines, e->tokens);
             }
         }
     } else {

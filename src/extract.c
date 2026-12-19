@@ -636,6 +636,33 @@ static void ts_emit_sym_from_nodes(const TsWalkCtx *w, uint8_t kind, TSNode name
     if (out_idx) *out_idx = idx;
 }
 
+static TSNode ts_find_c_func_decl_in_node(TSNode n, int depth) {
+    if (ts_node_is_null(n) || depth > 4) return (TSNode){0};
+    if (strcmp(ts_node_type(n), "function_declarator") == 0) return n;
+    uint32_t nc = ts_node_named_child_count(n);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode f = ts_find_c_func_decl_in_node(ts_node_named_child(n, i), depth + 1);
+        if (!ts_node_is_null(f)) return f;
+    }
+    return (TSNode){0};
+}
+
+static bool ts_try_emit_c_recovered_fn(const TsWalkCtx *w, TSNode header_node, TSNode body_node,
+                                       uint32_t outer_start, uint32_t doc_start,
+                                       uint32_t doc_end, bool has_doc, uint8_t parent_idx) {
+    if (w->lang_id != TH_LANG_C || ts_node_is_null(body_node) ||
+        strcmp(ts_node_type(body_node), "compound_statement") != 0) {
+        return false;
+    }
+    TSNode fdecl = ts_find_c_func_decl_in_node(header_node, 0);
+    TSNode name = ts_unwrap_c_declarator_name(fdecl);
+    if (ts_node_is_null(name)) return false;
+    uint8_t kind = (parent_idx != 0xFF) ? TH_SYM_METHOD : TH_SYM_FUNCTION;
+    ts_emit_sym_from_nodes(w, kind, name, outer_start, body_node, body_node,
+                           doc_start, doc_end, has_doc, parent_idx, NULL);
+    return true;
+}
+
 static void ts_handle_node(const TsWalkCtx *w, TSNode node, uint32_t outer_start,
                            uint32_t doc_start, uint32_t doc_end, bool has_doc,
                            uint8_t parent_idx) {
@@ -920,7 +947,7 @@ static void ts_handle_node(const TsWalkCtx *w, TSNode node, uint32_t outer_start
         return;
     }
 
-    /* Recover from local syntax errors by checking named children */
+    /* Recover from local syntax errors by walking children (ts_walk_block recovers split C headers) */
     if (strcmp(t, "ERROR") == 0) {
         ts_walk_block(w, node, parent_idx);
     }
@@ -943,6 +970,18 @@ static void ts_walk_block(const TsWalkCtx *w, TSNode container, uint8_t parent_i
             }
             doc_end = ce;
             continue;
+        }
+        /* Handle C/C++ macro-annotated headers where Tree-sitter splits header + {body} */
+        if (w->lang_id == TH_LANG_C && i + 1 < nc &&
+            (strcmp(ct, "ERROR") == 0 || strcmp(ct, "function_declarator") == 0 ||
+             strcmp(ct, "pointer_declarator") == 0 || strcmp(ct, "declaration") == 0)) {
+            TSNode next_ch = ts_node_named_child(container, i + 1);
+            if (ts_try_emit_c_recovered_fn(w, ch, next_ch, ts_node_start_byte(ch),
+                                           doc_start, doc_end, has_doc, parent_idx)) {
+                has_doc = false;
+                i++;
+                continue;
+            }
         }
         ts_handle_node(w, ch, ts_node_start_byte(ch), doc_start, doc_end, has_doc, parent_idx);
         has_doc = false;

@@ -890,6 +890,105 @@ static void test_manifest_alias_resolution(void) {
     printf("PASS: test_manifest_alias_resolution\n");
 }
 
+static void test_competitor_inspired_features(void) {
+    char root[] = "/tmp/treeholic_adapt_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    write_fixture(root, "Doc/sched.md",
+        "# Scheduler Notes\n"
+        "See __schedule and __schedule and __schedule details.\n"
+        "Also dict_resize notes.\n");
+    write_fixture(root, "Misc/README.valgrind",
+        "Notes about dict_resize dict_resize dict_resize for debugging.\n");
+    write_fixture(root, "kernel/core.c",
+        "static void helper_schedule_fast(int x) {\n"
+        "    if (x) return;\n"
+        "}\n"
+        "/* Main scheduler entry point */\n"
+        "static void __sched notrace __schedule(int sched_mode)\n"
+        "{\n"
+        "    helper_schedule_fast(sched_mode);\n"
+        "}\n");
+    write_fixture(root, "objects/dict.c",
+        "static int dict_resize(int new_size) {\n"
+        "    return new_size;\n"
+        "}\n");
+    write_fixture(root, "scripts/setup.py",
+        "def helper_init():\n"
+        "    return 1\n");
+
+    char idx_dir[4096], idx_path[4096];
+    snprintf(idx_dir, sizeof(idx_dir), "%s/.treeholic", root);
+    snprintf(idx_path, sizeof(idx_path), "%s/.treeholic/base.idx", root);
+    mkdir(idx_dir, 0755);
+
+    assert(th_index_build(root, idx_path, 1) == 0);
+    ThIndex idx;
+    assert(th_index_open(&idx, root, idx_path) == 0);
+
+    Arena arena;
+    arena_init(&arena, 64 * 1024);
+
+    /* 1. Kernel macro function __schedule extracted and ranked #1 over Doc/sched.md */
+    ThLocateReq loc1 = { .query = "__schedule", .k = 5 };
+    ThLocateResp r1;
+    assert(th_query_locate(&idx, &loc1, &arena, &r1) == 0);
+    assert(r1.count >= 1);
+    assert(strcmp(r1.hits[0].path, "kernel/core.c") == 0);
+    assert(r1.hits[0].symbol != NULL && strcmp(r1.hits[0].symbol, "__schedule") == 0);
+
+    /* 2. Exact symbol beats Misc/README.valgrind */
+    arena_reset(&arena);
+    ThLocateReq loc2 = { .query = "dict_resize", .k = 5 };
+    ThLocateResp r2;
+    assert(th_query_locate(&idx, &loc2, &arena, &r2) == 0);
+    assert(r2.count >= 1);
+    assert(strcmp(r2.hits[0].path, "objects/dict.c") == 0);
+    assert(r2.hits[0].symbol != NULL && strcmp(r2.hits[0].symbol, "dict_resize") == 0);
+
+    /* 3. Inline ext:/dir: hints filter locate */
+    arena_reset(&arena);
+    ThLocateReq loc3 = { .query = "helper ext:py dir:scripts", .k = 5 };
+    ThLocateResp r3;
+    assert(th_query_locate(&idx, &loc3, &arena, &r3) == 0);
+    assert(r3.count == 1);
+    assert(strcmp(r3.hits[0].path, "scripts/setup.py") == 0);
+
+    /* 4. context_extract by line & symbol */
+    arena_reset(&arena);
+    ThExtractReq ex1 = { .path = "kernel/core.c", .line = 7 };
+    ThExtractResp exr1;
+    assert(th_query_extract(&idx, &ex1, &arena, &exr1) == 0);
+    assert(exr1.found);
+    assert(exr1.symbol != NULL && strcmp(exr1.symbol, "__schedule") == 0);
+    assert(strstr(exr1.content, "helper_schedule_fast(sched_mode)") != NULL);
+
+    arena_reset(&arena);
+    ThExtractReq ex2 = { .path = "objects/dict.c", .symbol = "dict_resize" };
+    ThExtractResp exr2;
+    assert(th_query_extract(&idx, &ex2, &arena, &exr2) == 0);
+    assert(exr2.found && exr2.symbol && strcmp(exr2.symbol, "dict_resize") == 0);
+
+    /* 5. context_tree token-rollup & glob path filter */
+    arena_reset(&arena);
+    ThTreeReq tr1 = { .max_depth = 2, .limit = 50 };
+    ThTreeResp trr1;
+    assert(th_query_tree(&idx, &tr1, &arena, &trr1) == 0);
+    assert(trr1.total_files == 5);
+    assert(trr1.count >= 5);
+
+    arena_reset(&arena);
+    ThTreeReq tr2 = { .pattern = "*.c", .limit = 20 };
+    ThTreeResp trr2;
+    assert(th_query_tree(&idx, &tr2, &arena, &trr2) == 0);
+    assert(trr2.count == 2);
+
+    arena_free(&arena);
+    th_index_close(&idx);
+    rm_rf(root);
+    printf("PASS: test_competitor_inspired_features\n");
+}
+
 int main(void) {
     test_json_parser();
     test_fixture_end_to_end();
@@ -900,6 +999,7 @@ int main(void) {
     test_c_outlines_coalesce_and_overlay_edges();
     test_treesitter_multilang();
     test_manifest_alias_resolution();
+    test_competitor_inspired_features();
     printf("All tests passed!\n");
     return 0;
 }

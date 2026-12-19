@@ -227,6 +227,47 @@ typedef struct {
     uint32_t     omitted_candidates;
 } ThPackResp;
 
+typedef struct {
+    const char *path;
+    uint32_t    line;   /* 1-indexed line (0 if selecting by symbol) */
+    const char *symbol; /* optional symbol name */
+} ThExtractReq;
+
+typedef struct {
+    bool        found;
+    const char *path;
+    const char *symbol;
+    uint8_t     kind;
+    uint32_t    start_line;
+    uint32_t    end_line;
+    uint32_t    tokens;
+    const char *content;
+} ThExtractResp;
+
+typedef struct {
+    const char *subtree;   /* optional dir prefix */
+    const char *pattern;   /* optional glob/substring filter */
+    uint32_t    max_depth; /* relative depth (default 2 when pattern empty) */
+    uint32_t    limit;     /* max entries (default 150) */
+} ThTreeReq;
+
+typedef struct {
+    const char *path;
+    bool        is_dir;
+    uint16_t    depth;
+    uint32_t    files;
+    uint32_t    lines;
+    uint32_t    tokens;
+} ThTreeEntry;
+
+typedef struct {
+    ThTreeEntry *entries;
+    uint32_t     count;
+    uint32_t     total_files;
+    uint32_t     total_lines;
+    uint64_t     total_tokens;
+} ThTreeResp;
+
 /* Lifecycle & building */
 int th_index_build(const char *root_dir, const char *out_index_path, uint64_t generation);
 int th_index_open(ThIndex *idx, const char *root_dir, const char *index_path);
@@ -251,6 +292,8 @@ void th_watcher_stop(ThWatcher *watcher);
 int th_query_locate(const ThIndex *idx, const ThLocateReq *req, Arena *arena, ThLocateResp *resp);
 int th_query_grep_cone(const ThIndex *idx, const ThGrepReq *req, Arena *arena, ThGrepResp *resp);
 int th_query_pack(const ThIndex *idx, const ThPackReq *req, Arena *arena, ThPackResp *resp);
+int th_query_extract(const ThIndex *idx, const ThExtractReq *req, Arena *arena, ThExtractResp *resp);
+int th_query_tree(const ThIndex *idx, const ThTreeReq *req, Arena *arena, ThTreeResp *resp);
 
 /* Helpers */
 const char *th_sym_kind_name(uint8_t kind);

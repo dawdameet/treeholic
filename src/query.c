@@ -386,7 +386,198 @@ static bool overlay_has_trigram(const ThOverlayFile *oe, uint32_t tri) {
     return false;
 }
 
-/* ---------- context.locate ---------- */
+/* ---------- context.locate & ranking helpers ---------- */
+
+static bool ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool glob_match_ci(const char *pat, const char *str) {
+    if (!pat || !pat[0]) return true;
+    /* If pattern has no glob wildcards, perform substring match */
+    if (!strchr(pat, '*') && !strchr(pat, '?')) return ascii_icontains(str, pat);
+    const char *p = pat, *s = str, *star = NULL, *ss = NULL;
+    while (*s) {
+        unsigned char cp = (unsigned char)*p, cs = (unsigned char)*s;
+        if (cp >= 'A' && cp <= 'Z') cp += 'a' - 'A';
+        if (cs >= 'A' && cs <= 'Z') cs += 'a' - 'A';
+        if (*p == '?' || cp == cs) {
+            p++; s++;
+        } else if (*p == '*') {
+            star = p++;
+            ss = s;
+        } else if (star) {
+            p = star + 1;
+            s = ++ss;
+        } else {
+            return false;
+        }
+    }
+    while (*p == '*') p++;
+    return *p == '\0';
+}
+
+static uint8_t slot_lang_id(const ThIndex *idx, uint32_t slot) {
+    if (slot < idx->hdr->file_count) return idx->files[slot].lang_id;
+    uint32_t oi = slot - idx->hdr->file_count;
+    return (oi < idx->overlay.entry_count) ? idx->overlay.entries[oi].lang_id : TH_LANG_UNKNOWN;
+}
+
+static bool path_has_ext_ci(const char *path, const char *ext) {
+    if (!ext || !ext[0]) return true;
+    const char *dot = strrchr(path, '.');
+    if (!dot || !dot[1]) return false;
+    if (ext[0] == '.') ext++;
+    return ascii_ieq(dot + 1, ext);
+}
+
+static bool lang_matches_hint(uint8_t lang_id, const char *hint) {
+    if (!hint || !hint[0]) return true;
+    if (ascii_ieq(hint, "c") || ascii_ieq(hint, "cpp") || ascii_ieq(hint, "c++")) return lang_id == TH_LANG_C;
+    if (ascii_ieq(hint, "py") || ascii_ieq(hint, "python")) return lang_id == TH_LANG_PYTHON;
+    if (ascii_ieq(hint, "ts") || ascii_ieq(hint, "js") || ascii_ieq(hint, "tsx") || ascii_ieq(hint, "jsx"))
+        return lang_id == TH_LANG_JS_TS;
+    if (ascii_ieq(hint, "rs") || ascii_ieq(hint, "rust")) return lang_id == TH_LANG_RUST;
+    if (ascii_ieq(hint, "go") || ascii_ieq(hint, "golang")) return lang_id == TH_LANG_GO;
+    if (ascii_ieq(hint, "zig")) return lang_id == TH_LANG_ZIG;
+    return true;
+}
+
+static bool is_noncode_doc(uint8_t lang_id, const char *path) {
+    if (lang_id == TH_LANG_MARKDOWN || lang_id == TH_LANG_UNKNOWN) return true;
+    if (path_has_dir_prefix(path, "Doc") || path_has_dir_prefix(path, "docs") ||
+        path_has_dir_prefix(path, "doc") || path_has_dir_prefix(path, "Misc")) {
+        return true;
+    }
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    return ascii_icontains(base, "README");
+}
+
+static void parse_locate_hints(const char *query, Arena *arena,
+                               const char **out_clean_query,
+                               char ***out_raw_terms, uint32_t *out_raw_cnt,
+                               const char **out_ext, const char **out_dir,
+                               const char **out_lang, bool *out_wants_doc) {
+    *out_clean_query = query ? query : "";
+    *out_raw_terms = NULL;
+    *out_raw_cnt = 0;
+    *out_ext = NULL;
+    *out_dir = NULL;
+    *out_lang = NULL;
+    *out_wants_doc = false;
+    if (!query || !query[0]) return;
+
+    size_t qlen = strlen(query);
+    char *buf = (char *)arena_alloc(arena, qlen + 1);
+    size_t bpos = 0;
+    uint32_t cap = 16, rcnt = 0;
+    char **rterms = (char **)arena_alloc(arena, cap * sizeof(char *));
+
+    const char *p = query;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        size_t tlen = (size_t)(p - s);
+
+        if (tlen > 4 && strncmp(s, "ext:", 4) == 0) {
+            *out_ext = arena_strndup(arena, s + 4, tlen - 4);
+            continue;
+        }
+        if (tlen > 4 && strncmp(s, "dir:", 4) == 0) {
+            *out_dir = arena_strndup(arena, s + 4, tlen - 4);
+            continue;
+        }
+        if (tlen > 5 && strncmp(s, "lang:", 5) == 0) {
+            *out_lang = arena_strndup(arena, s + 5, tlen - 5);
+            continue;
+        }
+
+        if (bpos > 0) buf[bpos++] = ' ';
+        memcpy(buf + bpos, s, tlen);
+        bpos += tlen;
+
+        /* Trim surrounding punctuation (keep '_' for C/Python identifiers) */
+        size_t rs = 0, re = tlen;
+        while (rs < re && !isalnum((unsigned char)s[rs]) && s[rs] != '_') rs++;
+        while (re > rs && !isalnum((unsigned char)s[re - 1]) && s[re - 1] != '_') re--;
+        if (re > rs) {
+            char *rt = arena_strndup(arena, s + rs, re - rs);
+            if (ascii_ieq(rt, "doc") || ascii_ieq(rt, "docs") || ascii_ieq(rt, "readme") ||
+                ascii_ieq(rt, "rst") || ascii_ieq(rt, "md") || ascii_ieq(rt, "markdown")) {
+                *out_wants_doc = true;
+            }
+            if (rcnt == cap) {
+                uint32_t nc = cap * 2;
+                char **nr = (char **)arena_alloc(arena, nc * sizeof(char *));
+                memcpy(nr, rterms, rcnt * sizeof(char *));
+                rterms = nr;
+                cap = nc;
+            }
+            rterms[rcnt++] = rt;
+        }
+    }
+    buf[bpos] = '\0';
+    *out_clean_query = buf;
+    *out_raw_terms = rterms;
+    *out_raw_cnt = rcnt;
+}
+
+static bool is_ident_like_token(const char *t) {
+    if (!t || !t[0]) return false;
+    bool has_lower = false, has_camel = false, has_digit = false;
+    size_t upper_cnt = 0, len = 0;
+    for (const char *p = t; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        len++;
+        if (c == '_') return true;
+        if (c >= '0' && c <= '9') has_digit = true;
+        else if (c >= 'a' && c <= 'z') has_lower = true;
+        else if (c >= 'A' && c <= 'Z') {
+            upper_cnt++;
+            if (has_lower) has_camel = true;
+        }
+    }
+    return has_camel || (has_digit && len >= 3) || (upper_cnt >= 2 && has_lower);
+}
+
+static int score_symbol_match(const char *sname,
+                              char **raw_terms, uint32_t raw_cnt,
+                              char **qterms, uint32_t qcount,
+                              int *out_exact_level) {
+    int best = 0;
+    int exact = 0;
+    for (uint32_t ri = 0; ri < raw_cnt; ri++) {
+        const char *rt = raw_terms[ri];
+        if (strcmp(sname, rt) == 0) {
+            if (1000 > best) best = 1000;
+            if (2 > exact) exact = 2;
+        } else if (ascii_ieq(sname, rt)) {
+            if (900 > best) best = 900;
+            if (1 > exact) exact = 1;
+        } else if (strlen(rt) >= 3 && ascii_icontains(sname, rt)) {
+            if (200 > best) best = 200;
+        }
+    }
+    int sub_m = 0;
+    for (uint32_t qi = 0; qi < qcount; qi++) {
+        if (ascii_icontains(sname, qterms[qi])) sub_m++;
+    }
+    int sub_sc = sub_m * 10;
+    if (best > 0) sub_sc += best;
+    if (out_exact_level) *out_exact_level = exact;
+    return sub_sc;
+}
 
 typedef struct {
     uint32_t slot;
@@ -397,6 +588,7 @@ typedef struct {
     uint32_t tree_dist;
     bool     direct_callee;
     bool     direct_caller;
+    bool     exact_sym;
 } RankedSlot;
 
 static int cmp_ranked_slot(const void *a, const void *b) {
@@ -451,14 +643,29 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
     uint32_t anchor_slot = find_slot_by_path(idx, req->anchor.path);
     uint32_t anchor_node = UINT32_MAX;
     uint8_t anchor_flags = 0;
+    uint8_t anchor_lang = TH_LANG_UNKNOWN;
+    bool anchor_is_doc = false;
     if (anchor_slot != UINT32_MAX) {
-        slot_path(idx, anchor_slot, &anchor_flags, &anchor_node, NULL);
+        const char *ap = slot_path(idx, anchor_slot, &anchor_flags, &anchor_node, NULL);
+        anchor_lang = slot_lang_id(idx, anchor_slot);
+        if (ap) anchor_is_doc = is_noncode_doc(anchor_lang, ap);
     }
 
+    const char *clean_query = NULL;
+    char **raw_terms = NULL;
+    uint32_t raw_cnt = 0;
+    const char *hint_ext = NULL;
+    const char *hint_dir = NULL;
+    const char *hint_lang = NULL;
+    bool wants_doc = anchor_is_doc;
+    parse_locate_hints(req->query, arena, &clean_query, &raw_terms, &raw_cnt,
+                       &hint_ext, &hint_dir, &hint_lang, &wants_doc);
+
+    const char *eff_subtree = (req->subtree && req->subtree[0]) ? req->subtree : hint_dir;
     uint32_t sub_node = UINT32_MAX;
     uint32_t sub_tin = 0, sub_tout = UINT32_MAX;
-    if (req->subtree && req->subtree[0]) {
-        sub_node = find_subtree_node(idx, req->subtree);
+    if (eff_subtree && eff_subtree[0]) {
+        sub_node = find_subtree_node(idx, eff_subtree);
         if (sub_node != UINT32_MAX) {
             sub_tin = idx->nodes[sub_node].t_in;
             sub_tout = idx->nodes[sub_node].t_out;
@@ -481,7 +688,7 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
     uint32_t cand_slot_cnt = 0;
 
     char **qterms = NULL;
-    uint32_t qcount = th_tokenize_query(req->query, arena, &qterms);
+    uint32_t qcount = th_tokenize_query(clean_query, arena, &qterms);
     const double k1 = 1.2, b_param = 0.75;
 
     for (uint32_t qi = 0; qi < qcount; qi++) {
@@ -574,6 +781,26 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
         }
     }
 
+    /* Also allow pure filter/hint queries when no BM25 terms exist */
+    if (qcount == 0 && (eff_subtree || hint_ext || hint_lang)) {
+        for (uint32_t s = 0; s < n_slots; s++) {
+            if (!cand_seen[s] && slot_path(idx, s, NULL, NULL, NULL)) {
+                cand_seen[s] = 1;
+                cand_slots[cand_slot_cnt++] = s;
+            }
+        }
+    }
+
+    /* Determine which raw tokens look like code identifiers (vs natural-language prose) */
+    bool has_ident_query = (raw_cnt > 0 && raw_cnt <= 2);
+    uint32_t ident_cnt = 0;
+    char **ident_terms = raw_cnt ? (char **)arena_alloc(arena, raw_cnt * sizeof(char *)) : NULL;
+    for (uint32_t ri = 0; ri < raw_cnt; ri++) {
+        if (raw_cnt <= 2 || is_ident_like_token(raw_terms[ri])) {
+            ident_terms[ident_cnt++] = raw_terms[ri];
+        }
+    }
+
     /* 3. Score & filter candidate slots */
     RankedSlot *cands = (RankedSlot *)arena_calloc(arena, cand_slot_cnt ? cand_slot_cnt : 1, sizeof(RankedSlot));
     uint32_t cand_count = 0;
@@ -585,12 +812,16 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
         const char *p = slot_path(idx, s, &flags, &nid, NULL);
         if (!p) continue;
 
+        uint8_t lang_id = slot_lang_id(idx, s);
+        if (hint_ext && !path_has_ext_ci(p, hint_ext)) continue;
+        if (hint_lang && !lang_matches_hint(lang_id, hint_lang)) continue;
+
         /* Subtree filter */
-        if (req->subtree && req->subtree[0]) {
+        if (eff_subtree && eff_subtree[0]) {
             if (sub_node != UINT32_MAX && nid != UINT32_MAX) {
                 uint32_t tin = idx->nodes[nid].t_in;
                 if (tin < sub_tin || tin > sub_tout) continue;
-            } else if (!path_has_dir_prefix(p, req->subtree)) {
+            } else if (!path_has_dir_prefix(p, eff_subtree)) {
                 continue;
             }
         }
@@ -610,45 +841,62 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
             d_caller = is_direct_edge(idx, anchor_slot, s, false);
         }
 
-        /* Boost files that define symbols matching query terms (only for relevant files) */
+        /* Fast symbol match: cheap subword count + exact match check for identifier tokens */
         int best_def_matches = 0;
+        int best_exact = 0;
         if (qcount > 0 && (bm > 0.0 || pr >= 0.01 || td <= 4 || d_callee || d_caller)) {
             if (s < idx->hdr->file_count && nid != UINT32_MAX) {
                 uint32_t fs = idx->nodes[nid].first_sym;
                 uint32_t sc = idx->nodes[nid].sym_count;
                 for (uint32_t si = 0; si < sc; si++) {
                     const char *sname = idx->strtab + idx->symbols[fs + si].name_off;
+                    for (uint32_t ri = 0; ri < ident_cnt && best_exact < 2; ri++) {
+                        if (strcmp(sname, ident_terms[ri]) == 0) best_exact = 2;
+                        else if (best_exact < 1 && ascii_ieq(sname, ident_terms[ri])) best_exact = 1;
+                    }
+                    int m = 0;
+                    for (uint32_t qi = 0; qi < qcount; qi++) {
+                        if (ascii_icontains(sname, qterms[qi])) m++;
+                    }
+                    if (m > best_def_matches) best_def_matches = m;
+                    if (best_def_matches == (int)qcount && (ident_cnt == 0 || best_exact == 2)) break;
+                }
+            } else if (s >= idx->hdr->file_count) {
+                const ThOverlayFile *oe = &idx->overlay.entries[s - idx->hdr->file_count];
+                for (uint32_t si = 0; si < oe->sym_count; si++) {
+                    const char *sname = oe->symbols[si].name;
+                    for (uint32_t ri = 0; ri < ident_cnt && best_exact < 2; ri++) {
+                        if (strcmp(sname, ident_terms[ri]) == 0) best_exact = 2;
+                        else if (best_exact < 1 && ascii_ieq(sname, ident_terms[ri])) best_exact = 1;
+                    }
                     int m = 0;
                     for (uint32_t qi = 0; qi < qcount; qi++) {
                         if (ascii_icontains(sname, qterms[qi])) m++;
                     }
                     if (m > best_def_matches) best_def_matches = m;
                 }
-            } else if (s >= idx->hdr->file_count) {
-                const ThOverlayFile *oe = &idx->overlay.entries[s - idx->hdr->file_count];
-                for (uint32_t si = 0; si < oe->sym_count; si++) {
-                    int m = 0;
-                    for (uint32_t qi = 0; qi < qcount; qi++) {
-                        if (ascii_icontains(oe->symbols[si].name, qterms[qi])) m++;
-                    }
-                    if (m > best_def_matches) best_def_matches = m;
-                }
             }
         }
+
         double sym_boost = (qcount > 0 && best_def_matches > 0)
                                ? (2.0 * ((double)best_def_matches / (double)qcount))
                                : 0.0;
+        if (best_exact == 2) sym_boost += 4.5;
+        else if (best_exact == 1) sym_boost += 3.5;
+
         double edge_boost = (d_callee ? 0.8 : 0.0) + (d_caller ? 0.6 : 0.0);
 
-        /* Require at least lexical or structural signal if query provided */
+        /* Require lexical, structural, or explicit filter signal */
         if (qcount > 0 && bm <= 0.0 && pr < 0.02 && sym_boost <= 0.0 && edge_boost <= 0.0) continue;
-        if (qcount == 0 && anchor_slot == UINT32_MAX) continue;
+        if (qcount == 0 && anchor_slot == UINT32_MAX && !eff_subtree && !hint_ext && !hint_lang) continue;
 
         double total = bm * 1.0 + sym_boost + edge_boost + pr * 6.0 + tr * 1.5;
+        if (qcount == 0 && anchor_slot == UINT32_MAX) total += 1.0;
 
         /* Negative structural priors */
         if (flags & (TH_FLAG_VENDORED | TH_FLAG_GENERATED)) total *= 0.15;
         if ((flags & TH_FLAG_TEST) && !(anchor_flags & TH_FLAG_TEST)) total *= 0.60;
+        if (!wants_doc && has_ident_query && is_noncode_doc(lang_id, p)) total *= 0.55;
 
         if (total <= 0.0) continue;
 
@@ -661,6 +909,7 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
         rs->tree_dist = td;
         rs->direct_callee = d_callee;
         rs->direct_caller = d_caller;
+        rs->exact_sym = (best_exact > 0);
     }
 
     if (cand_count > 1) qsort(cands, cand_count, sizeof(RankedSlot), cmp_ranked_slot);
@@ -679,7 +928,7 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
         hit->start_line = 1;
         hit->end_line = 1;
 
-        /* Pick best matching symbol in file if available */
+        /* Pick best matching symbol in file using exact > substring > subword rank */
         size_t flen = 0;
         uint8_t *fbuf = read_workspace_file(idx, path, arena, &flen);
         if (rs->slot < idx->hdr->file_count) {
@@ -689,16 +938,13 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
             hit->end_line = idx->files[rs->slot].line_count ? idx->files[rs->slot].line_count : 1;
 
             const ThSymbolOutline *best_sym = NULL;
-            int best_matches = -1;
+            int best_score = 0;
             for (uint32_t si = 0; si < sc; si++) {
                 const ThSymbolOutline *so = &idx->symbols[fs + si];
                 const char *sname = idx->strtab + so->name_off;
-                int matches = 0;
-                for (uint32_t qi = 0; qi < qcount; qi++) {
-                    if (strcasestr(sname, qterms[qi])) matches++;
-                }
-                if (matches > best_matches && matches > 0) {
-                    best_matches = matches;
+                int s_sc = score_symbol_match(sname, raw_terms, raw_cnt, qterms, qcount, NULL);
+                if (s_sc > best_score) {
+                    best_score = s_sc;
                     best_sym = so;
                 }
             }
@@ -715,24 +961,28 @@ static int th_query_locate_unlocked(const ThIndex *idx, const ThLocateReq *req, 
             uint32_t oi = rs->slot - idx->hdr->file_count;
             const ThOverlayFile *oe = &idx->overlay.entries[oi];
             hit->end_line = oe->line_count ? oe->line_count : 1;
+            const ThParsedSymbol *best_ps = NULL;
+            int best_score = 0;
             for (uint32_t si = 0; si < oe->sym_count; si++) {
                 const ThParsedSymbol *ps = &oe->symbols[si];
-                for (uint32_t qi = 0; qi < qcount; qi++) {
-                    if (strcasestr(ps->name, qterms[qi])) {
-                        hit->symbol = arena_strndup(arena, ps->name, strlen(ps->name));
-                        hit->kind = ps->kind;
-                        if (fbuf) {
-                            uint32_t ctmp = 0;
-                            byte_to_line_col(fbuf, flen, ps->body_start, &hit->start_line, &ctmp);
-                            byte_to_line_col(fbuf, flen, ps->body_end, &hit->end_line, &ctmp);
-                        }
-                        break;
-                    }
+                int s_sc = score_symbol_match(ps->name, raw_terms, raw_cnt, qterms, qcount, NULL);
+                if (s_sc > best_score) {
+                    best_score = s_sc;
+                    best_ps = ps;
                 }
-                if (hit->symbol) break;
+            }
+            if (best_ps) {
+                hit->symbol = arena_strndup(arena, best_ps->name, strlen(best_ps->name));
+                hit->kind = best_ps->kind;
+                if (fbuf) {
+                    uint32_t ctmp = 0;
+                    byte_to_line_col(fbuf, flen, best_ps->body_start, &hit->start_line, &ctmp);
+                    byte_to_line_col(fbuf, flen, best_ps->body_end, &hit->end_line, &ctmp);
+                }
             }
         }
 
+        if (rs->exact_sym && hit->reason_count < 4) hit->reasons[hit->reason_count++] = "exact-sym";
         if (rs->bm25_s > 0.0 && hit->reason_count < 4) hit->reasons[hit->reason_count++] = "bm25";
         if (rs->direct_callee && hit->reason_count < 4) hit->reasons[hit->reason_count++] = "1-hop-callee";
         if (rs->direct_caller && hit->reason_count < 4) hit->reasons[hit->reason_count++] = "1-hop-caller";
@@ -1336,6 +1586,269 @@ static int th_query_pack_unlocked(const ThIndex *idx, const ThPackReq *req, Aren
 int th_query_pack(const ThIndex *idx, const ThPackReq *req, Arena *arena, ThPackResp *resp) {
     if (idx->lock) pthread_rwlock_rdlock(&idx->lock->rwlock);
     int rc = th_query_pack_unlocked(idx, req, arena, resp);
+    if (idx->lock) pthread_rwlock_unlock(&idx->lock->rwlock);
+    return rc;
+}
+
+/* ---------- context.extract ---------- */
+
+static int th_query_extract_unlocked(const ThIndex *idx, const ThExtractReq *req,
+                                     Arena *arena, ThExtractResp *resp) {
+    memset(resp, 0, sizeof(*resp));
+    if (!req->path || !req->path[0]) return 0;
+    uint32_t slot = find_slot_by_path(idx, req->path);
+    const char *path = (slot != UINT32_MAX) ? slot_path(idx, slot, NULL, NULL, NULL) : req->path;
+
+    size_t flen = 0;
+    uint8_t *fbuf = read_workspace_file(idx, path, arena, &flen);
+    if (!fbuf || flen == 0) return 0;
+
+    size_t target_byte = 0;
+    if (req->line > 0) {
+        size_t be_tmp = 0;
+        line_range_to_bytes(fbuf, flen, req->line, req->line, &target_byte, &be_tmp);
+    }
+
+    uint32_t best_bs = 0, best_be = 0;
+    const char *best_name = NULL;
+    uint8_t best_kind = TH_SYM_MODULE;
+    int best_rank = -1;
+
+    if (slot != UINT32_MAX && slot < idx->hdr->file_count) {
+        uint32_t nid = idx->files[slot].node_id;
+        uint32_t fs = idx->nodes[nid].first_sym;
+        uint32_t sc = idx->nodes[nid].sym_count;
+        for (uint32_t i = 0; i < sc; i++) {
+            const ThSymbolOutline *so = &idx->symbols[fs + i];
+            const char *sname = idx->strtab + so->name_off;
+            if (req->symbol && req->symbol[0]) {
+                int r = strcmp(sname, req->symbol) == 0 ? 3 :
+                        ascii_ieq(sname, req->symbol) ? 2 :
+                        ascii_icontains(sname, req->symbol) ? 1 : 0;
+                if (r > best_rank) {
+                    best_rank = r;
+                    best_name = sname;
+                    best_kind = so->kind;
+                    best_bs = so->body_start;
+                    best_be = so->body_end;
+                }
+            } else if (req->line > 0 && target_byte >= so->body_start && target_byte <= so->body_end) {
+                uint32_t span = so->body_end - so->body_start;
+                int r = (int)(10000000u - (span < 9999999u ? span : 9999999u));
+                if (r > best_rank) {
+                    best_rank = r;
+                    best_name = sname;
+                    best_kind = so->kind;
+                    best_bs = so->body_start;
+                    best_be = so->body_end;
+                }
+            }
+        }
+    } else if (slot != UINT32_MAX && slot >= idx->hdr->file_count) {
+        const ThOverlayFile *oe = &idx->overlay.entries[slot - idx->hdr->file_count];
+        for (uint32_t i = 0; i < oe->sym_count; i++) {
+            const ThParsedSymbol *ps = &oe->symbols[i];
+            if (req->symbol && req->symbol[0]) {
+                int r = strcmp(ps->name, req->symbol) == 0 ? 3 :
+                        ascii_ieq(ps->name, req->symbol) ? 2 :
+                        ascii_icontains(ps->name, req->symbol) ? 1 : 0;
+                if (r > best_rank) {
+                    best_rank = r;
+                    best_name = arena_strndup(arena, ps->name, strlen(ps->name));
+                    best_kind = ps->kind;
+                    best_bs = ps->body_start;
+                    best_be = ps->body_end;
+                }
+            } else if (req->line > 0 && target_byte >= ps->body_start && target_byte <= ps->body_end) {
+                uint32_t span = ps->body_end - ps->body_start;
+                int r = (int)(10000000u - (span < 9999999u ? span : 9999999u));
+                if (r > best_rank) {
+                    best_rank = r;
+                    best_name = arena_strndup(arena, ps->name, strlen(ps->name));
+                    best_kind = ps->kind;
+                    best_bs = ps->body_start;
+                    best_be = ps->body_end;
+                }
+            }
+        }
+    }
+
+    size_t bs = 0, be = 0;
+    uint32_t sl = 1, el = 1, col_tmp = 0;
+    if (best_rank > 0 && best_be > best_bs && best_be <= flen) {
+        bs = best_bs;
+        be = best_be;
+        byte_to_line_col(fbuf, flen, bs, &sl, &col_tmp);
+        byte_to_line_col(fbuf, flen, be > 0 ? be - 1 : 0, &el, &col_tmp);
+    } else {
+        uint32_t center = req->line ? req->line : 1;
+        sl = (center > 15) ? center - 15 : 1;
+        el = center + 35;
+        line_range_to_bytes(fbuf, flen, sl, el, &bs, &be);
+        if (be > bs) {
+            byte_to_line_col(fbuf, flen, bs, &sl, &col_tmp);
+            byte_to_line_col(fbuf, flen, be - 1, &el, &col_tmp);
+        }
+    }
+
+    if (be <= bs) return 0;
+    resp->found = true;
+    resp->path = path;
+    resp->symbol = best_name;
+    resp->kind = best_kind;
+    resp->start_line = sl;
+    resp->end_line = el;
+    resp->content = arena_strndup(arena, (const char *)(fbuf + bs), be - bs);
+    resp->tokens = estimate_tokens(be - bs);
+    return 0;
+}
+
+int th_query_extract(const ThIndex *idx, const ThExtractReq *req, Arena *arena, ThExtractResp *resp) {
+    if (idx->lock) pthread_rwlock_rdlock(&idx->lock->rwlock);
+    int rc = th_query_extract_unlocked(idx, req, arena, resp);
+    if (idx->lock) pthread_rwlock_unlock(&idx->lock->rwlock);
+    return rc;
+}
+
+/* ---------- context.tree ---------- */
+
+static int th_query_tree_unlocked(const ThIndex *idx, const ThTreeReq *req,
+                                  Arena *arena, ThTreeResp *resp) {
+    memset(resp, 0, sizeof(*resp));
+    uint32_t nc = idx->hdr->node_count;
+    uint32_t fc = idx->hdr->file_count;
+    uint32_t limit = req->limit ? req->limit : 150;
+    uint32_t sub_node = 0;
+    if (req->subtree && req->subtree[0]) {
+        sub_node = find_subtree_node(idx, req->subtree);
+        if (sub_node == UINT32_MAX) return 0;
+    }
+
+    uint32_t sub_tin = (nc > 0) ? idx->nodes[sub_node].t_in : 0;
+    uint32_t sub_tout = (nc > 0) ? idx->nodes[sub_node].t_out : 0;
+    uint16_t base_depth = (nc > 0) ? idx->nodes[sub_node].depth : 0;
+    uint32_t max_rel_depth = req->max_depth ? req->max_depth : 2;
+
+    /* Path-filter / file-finder mode */
+    if (req->pattern && req->pattern[0]) {
+        uint32_t cap = limit;
+        ThTreeEntry *entries = (ThTreeEntry *)arena_calloc(arena, cap, sizeof(ThTreeEntry));
+        uint32_t cnt = 0;
+        for (uint32_t n = sub_tin; n <= sub_tout && n < nc; n++) {
+            const ThTreeNode *tn = &idx->nodes[n];
+            if (tn->kind != TH_NODE_FILE) continue;
+            if (tn->file_id >= fc || is_tombstoned(idx, tn->file_id)) continue;
+            const char *p = idx->strtab + tn->name_off;
+            if (!glob_match_ci(req->pattern, p)) continue;
+            const ThFileMeta *fm = &idx->files[tn->file_id];
+            resp->total_files++;
+            resp->total_lines += fm->line_count;
+            resp->total_tokens += fm->token_len;
+            if (cnt < cap) {
+                entries[cnt++] = (ThTreeEntry){
+                    .path = p,
+                    .is_dir = false,
+                    .depth = tn->depth,
+                    .files = 1,
+                    .lines = fm->line_count,
+                    .tokens = fm->token_len
+                };
+            }
+        }
+        for (uint32_t oi = 0; oi < idx->overlay.entry_count; oi++) {
+            const ThOverlayFile *oe = &idx->overlay.entries[oi];
+            if (req->subtree && req->subtree[0] && !path_has_dir_prefix(oe->rel_path, req->subtree)) continue;
+            if (!glob_match_ci(req->pattern, oe->rel_path)) continue;
+            resp->total_files++;
+            resp->total_lines += oe->line_count;
+            resp->total_tokens += oe->token_len;
+            if (cnt < cap) {
+                entries[cnt++] = (ThTreeEntry){
+                    .path = oe->rel_path,
+                    .is_dir = false,
+                    .depth = base_depth + 1,
+                    .files = 1,
+                    .lines = oe->line_count,
+                    .tokens = oe->token_len
+                };
+            }
+        }
+        resp->entries = entries;
+        resp->count = cnt;
+        return 0;
+    }
+
+    /* Token-count directory tree rollup mode */
+    uint32_t *n_files = (uint32_t *)arena_calloc(arena, nc ? nc : 1, sizeof(uint32_t));
+    uint32_t *n_lines = (uint32_t *)arena_calloc(arena, nc ? nc : 1, sizeof(uint32_t));
+    uint64_t *n_tokens = (uint64_t *)arena_calloc(arena, nc ? nc : 1, sizeof(uint64_t));
+
+    for (uint32_t f = 0; f < fc; f++) {
+        if (is_tombstoned(idx, f)) continue;
+        const ThFileMeta *fm = &idx->files[f];
+        uint32_t cur = fm->node_id;
+        while (cur < nc) {
+            n_files[cur]++;
+            n_lines[cur] += fm->line_count;
+            n_tokens[cur] += fm->token_len;
+            if (idx->nodes[cur].parent_id == UINT32_MAX) break;
+            cur = idx->nodes[cur].parent_id;
+        }
+    }
+    for (uint32_t oi = 0; oi < idx->overlay.entry_count; oi++) {
+        const ThOverlayFile *oe = &idx->overlay.entries[oi];
+        /* Walk parent directories present in base tree */
+        char dirbuf[4096];
+        snprintf(dirbuf, sizeof(dirbuf), "%s", oe->rel_path);
+        uint32_t anc = 0;
+        char *sl = strrchr(dirbuf, '/');
+        while (sl) {
+            *sl = '\0';
+            uint32_t dn = th_index_find_node(idx, dirbuf, strlen(dirbuf));
+            if (dn != UINT32_MAX) { anc = dn; break; }
+            sl = strrchr(dirbuf, '/');
+        }
+        uint32_t cur = anc;
+        while (cur < nc) {
+            n_files[cur]++;
+            n_lines[cur] += oe->line_count;
+            n_tokens[cur] += oe->token_len;
+            if (idx->nodes[cur].parent_id == UINT32_MAX) break;
+            cur = idx->nodes[cur].parent_id;
+        }
+    }
+
+    if (nc > 0) {
+        resp->total_files = n_files[sub_node];
+        resp->total_lines = n_lines[sub_node];
+        resp->total_tokens = n_tokens[sub_node];
+    }
+
+    ThTreeEntry *entries = (ThTreeEntry *)arena_calloc(arena, limit, sizeof(ThTreeEntry));
+    uint32_t cnt = 0;
+    for (uint32_t n = sub_tin; n <= sub_tout && n < nc && cnt < limit; n++) {
+        const ThTreeNode *tn = &idx->nodes[n];
+        if (tn->depth > base_depth + max_rel_depth) continue;
+        if (n_files[n] == 0) continue;
+        const char *p = idx->strtab + tn->name_off;
+        entries[cnt++] = (ThTreeEntry){
+            .path = p[0] ? p : ".",
+            .is_dir = (tn->kind == TH_NODE_DIR),
+            .depth = tn->depth,
+            .files = n_files[n],
+            .lines = n_lines[n],
+            .tokens = (uint32_t)n_tokens[n]
+        };
+    }
+
+    resp->entries = entries;
+    resp->count = cnt;
+    return 0;
+}
+
+int th_query_tree(const ThIndex *idx, const ThTreeReq *req, Arena *arena, ThTreeResp *resp) {
+    if (idx->lock) pthread_rwlock_rdlock(&idx->lock->rwlock);
+    int rc = th_query_tree_unlocked(idx, req, arena, resp);
     if (idx->lock) pthread_rwlock_unlock(&idx->lock->rwlock);
     return rc;
 }
