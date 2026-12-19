@@ -1,0 +1,6 @@
+*.o
+*.d
+treeholic
+test_runner
+.treeholic/
+/tmp/
